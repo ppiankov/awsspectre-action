@@ -1,0 +1,160 @@
+name: 'AWSSpectre Scan'
+description: 'Detect AWS resource waste — idle EC2, unattached EBS, unused RDS, orphaned ELBs, NAT Gateways'
+author: 'ppiankov'
+
+branding:
+  icon: 'cloud'
+  color: 'orange'
+
+inputs:
+  regions:
+    description: 'Comma-separated region filter'
+    required: false
+    default: ''
+  all-regions:
+    description: 'Scan all enabled regions'
+    required: false
+    default: 'true'
+  idle-days:
+    description: 'Lookback window for utilization metrics'
+    required: false
+    default: '7'
+  stale-days:
+    description: 'Age threshold for snapshots'
+    required: false
+    default: '90'
+  min-monthly-cost:
+    description: 'Minimum monthly cost to report (dollars)'
+    required: false
+    default: '1.0'
+  format:
+    description: 'Output format: text, json, sarif, or spectrehub'
+    required: false
+    default: 'text'
+  profile:
+    description: 'AWS profile name'
+    required: false
+    default: ''
+  timeout:
+    description: 'Scan timeout'
+    required: false
+    default: '10m'
+  version:
+    description: 'AWSSpectre version to use (e.g., 0.1.0). Defaults to latest.'
+    required: false
+    default: 'latest'
+  args:
+    description: 'Additional arguments to pass to awsspectre scan'
+    required: false
+    default: ''
+  upload-sarif:
+    description: 'Upload SARIF results to GitHub Security tab (requires format=sarif)'
+    required: false
+    default: 'false'
+
+outputs:
+  exit-code:
+    description: 'Exit code from AWSSpectre action wrapper'
+    value: ${{ steps.scan.outputs.exit-code }}
+  report-path:
+    description: 'Path to the generated report file'
+    value: ${{ steps.scan.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Determine version
+      id: version
+      shell: bash
+      run: |
+        if [ "${{ inputs.version }}" = "latest" ]; then
+          VERSION=$(gh release view --repo ppiankov/awsspectre --json tagName --jq '.tagName' | sed 's/^v//')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+        else
+          echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+        fi
+      env:
+        GH_TOKEN: ${{ github.token }}
+
+    - name: Download AWSSpectre
+      shell: bash
+      run: |
+        VERSION="${{ steps.version.outputs.version }}"
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+        esac
+        OS="linux"
+
+        ASSET="awsspectre_${VERSION}_${OS}_${ARCH}.tar.gz"
+        URL="https://github.com/ppiankov/awsspectre/releases/download/v${VERSION}/${ASSET}"
+
+        echo "Downloading AWSSpectre ${VERSION} (${OS}/${ARCH})..."
+        curl -sSL "${URL}" -o /tmp/awsspectre.tar.gz
+        tar -xzf /tmp/awsspectre.tar.gz -C /tmp
+        chmod +x /tmp/awsspectre
+        echo "/tmp" >> "$GITHUB_PATH"
+
+    - name: Run AWSSpectre scan
+      id: scan
+      shell: bash
+      run: |
+        ARGS="--all-regions=${{ inputs.all-regions }}"
+        ARGS="${ARGS} --idle-days ${{ inputs.idle-days }}"
+        ARGS="${ARGS} --stale-days ${{ inputs.stale-days }}"
+        ARGS="${ARGS} --min-monthly-cost ${{ inputs.min-monthly-cost }}"
+        ARGS="${ARGS} --format ${{ inputs.format }}"
+        ARGS="${ARGS} --timeout ${{ inputs.timeout }}"
+
+        if [ -n "${{ inputs.regions }}" ]; then
+          ARGS="${ARGS} --regions ${{ inputs.regions }}"
+        fi
+
+        if [ -n "${{ inputs.profile }}" ]; then
+          ARGS="${ARGS} --profile ${{ inputs.profile }}"
+        fi
+
+        if [ -n "${{ inputs.args }}" ]; then
+          ARGS="${ARGS} ${{ inputs.args }}"
+        fi
+
+        REPORT_PATH=""
+        if [ "${{ inputs.format }}" = "sarif" ]; then
+          REPORT_PATH="${{ runner.temp }}/awsspectre.sarif"
+          echo "report-path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+          set +e
+          awsspectre scan ${ARGS} > "${REPORT_PATH}"
+          EXIT_CODE=$?
+          set -e
+        elif [ "${{ inputs.format }}" = "json" ] || [ "${{ inputs.format }}" = "spectrehub" ]; then
+          REPORT_PATH="${{ runner.temp }}/awsspectre.json"
+          echo "report-path=${REPORT_PATH}" >> "$GITHUB_OUTPUT"
+          set +e
+          awsspectre scan ${ARGS} > "${REPORT_PATH}"
+          EXIT_CODE=$?
+          set -e
+        else
+          set +e
+          awsspectre scan ${ARGS}
+          EXIT_CODE=$?
+          set -e
+        fi
+
+        echo "exit-code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+
+        if [ "${EXIT_CODE}" -eq 2 ]; then
+          echo "::error::AWSSpectre encountered a configuration or AWS error (exit code 2)"
+          exit 2
+        fi
+
+        if [ "${EXIT_CODE}" -eq 1 ]; then
+          echo "::warning::AWSSpectre found resource waste findings (exit code 1)"
+        fi
+
+    - name: Upload SARIF
+      if: inputs.upload-sarif == 'true' && inputs.format == 'sarif' && always()
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.report-path }}
+        category: awsspectre
